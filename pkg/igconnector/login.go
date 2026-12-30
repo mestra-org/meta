@@ -4,16 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
-	"slices"
+	"time"
 
 	"github.com/rs/zerolog"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
 	"maunium.net/go/mautrix/bridgev2/status"
 
-	"go.mau.fi/util/exslices"
+	"go.mau.fi/util/l10n"
+	"go.mau.fi/util/shape"
 
 	"go.mau.fi/mautrix-meta/pkg/instameow"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
@@ -31,6 +31,50 @@ const (
 
 	instagramWebLoggedInURLPattern = "^https://www\\.instagram\\.com/(?:direct/(?:inbox/|t/[0-9]+/)?|accounts/onetap/)?(?:\\?.*)?$"
 )
+
+const instagramInitJS = `if (/(^|\.)instagram\.com$/.test(location.hostname) && navigator.maxTouchPoints > 0) {
+	Object.defineProperty(Navigator.prototype, "maxTouchPoints", {get: () => 0})
+	const matchMedia = window.matchMedia.bind(window)
+	window.matchMedia = query => matchMedia(String(query)
+		.replace(/\(\s*hover\s*:\s*none\s*\)/gi, "(hover: hover)")
+		.replace(/\(\s*pointer\s*:\s*coarse\s*\)/gi, "(pointer: fine)"))
+}`
+
+const instagramExtractJS = `(() => {
+	if (window.mautrixInstagramLogin || !/(^|\.)instagram\.com$/.test(location.hostname)) {
+		return Promise.resolve({})
+	}
+	window.mautrixInstagramLogin = true
+	const config = name => {
+		try {
+			return require(name)
+		} catch {}
+	}
+	const started = Date.now()
+	const clicked = new Set()
+	const declineCookies = setInterval(() => {
+		const initial = config("InitialCookieConsent")
+		const polaris = config("PolarisCookieConsent")
+		const shown = initial?.shouldShowCookieBanner || polaris?.should_show_consent_dialog
+		const dialogs = shown ? [...document.querySelectorAll("div[role=dialog]")].filter(dialog => /cookie/i.test(dialog.textContent)) : []
+		const controls = dialogs.flatMap(dialog => [...dialog.querySelectorAll("button, [role=button]")])
+		const label = control => (control.getAttribute("aria-label") || control.textContent || "").trim().toLowerCase()
+		const decline = controls.find(control => ["decline optional cookies", "only allow essential cookies"].includes(label(control)))
+		const fallback = !decline && !clicked.size && dialogs
+			.map(dialog => dialog.querySelectorAll("button"))
+			.find(buttons => buttons.length > 1)
+		if (decline && !clicked.has(decline)) {
+			clicked.add(decline)
+			decline.click()
+		} else if (fallback) {
+			fallback[fallback.length - 1].click()
+		}
+		if (fallback || (clicked.size && !decline) || (initial && polaris && !shown) || Date.now() - started > 30000) {
+			clearInterval(declineCookies)
+		}
+	}, 500)
+	return Promise.resolve({})
+})()`
 
 func (ic *IGConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flowID string) (bridgev2.LoginProcess, error) {
 	switch flowID {
@@ -54,8 +98,8 @@ func (ic *IGConnector) CreateLogin(ctx context.Context, user *bridgev2.User, flo
 
 var (
 	loginFlowInstagram = bridgev2.LoginFlow{
-		Name:        "Cookies",
-		Description: "Login using cookies from instagram.com",
+		Name:        msgFlowCookiesName.Message(),
+		Description: msgFlowCookiesDescription.Message(),
 		ID:          FlowIDCookies,
 	}
 )
@@ -93,7 +137,7 @@ func (m *MetaCookieLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeCookies,
 		StepID:       LoginStepIDCookies,
-		Instructions: "Enter a JSON object with your cookies, or a cURL command copied from browser devtools.",
+		Instructions: msgStepCookiesInstructions.Message(),
 		CookiesParams: &bridgev2.LoginCookiesParams{
 			//UserAgent:         useragent.UserAgent,
 			URL: "https://www.instagram.com/accounts/login/",
@@ -102,13 +146,15 @@ func (m *MetaCookieLogin) Start(ctx context.Context) (*bridgev2.LoginStep, error
 				cookieListToFields(cookies.IGOptionalCookies, "instagram.com", false)...,
 			),
 			WaitForURLPattern: instagramWebLoggedInURLPattern,
+			InitJS:            instagramInitJS,
+			ExtractJS:         instagramExtractJS,
 		},
 	}, nil
 }
 
 func (m *MetaCookieLogin) Cancel() {}
 
-func getInstaClient(log zerolog.Logger, conn *IGConnector, c *cookies.Cookies, useProxy bool) (*instameow.Client, error) {
+func getInstaClient(ctx context.Context, log zerolog.Logger, conn *IGConnector, c *cookies.Cookies, useProxy bool) (*instameow.Client, error) {
 	client := instameow.NewClient(instameow.ClientParams{
 		Cookies:                   c,
 		Log:                       log,
@@ -116,9 +162,9 @@ func getInstaClient(log zerolog.Logger, conn *IGConnector, c *cookies.Cookies, u
 		DisableTyping:             conn.Config.DisableTyping,
 		LogRedactedLoginResponses: conn.Config.LogRedactedLoginResponses,
 	})
-	if useProxy && (conn.Config.GetProxyFrom != "" || conn.Config.Proxy != "") {
-		client.GetHTTP().GetNewProxy = conn.getProxy
-		if !client.GetHTTP().UpdateProxy("login") {
+	if useProxy && conn.Bridge.Config.Proxy.IsConfigured() {
+		client.GetHTTP().GetNewProxy = conn.Bridge.GetProxy
+		if !client.GetHTTP().UpdateProxy(ctx, "login") {
 			return nil, fmt.Errorf("failed to update proxy")
 		}
 	}
@@ -146,7 +192,7 @@ func loginWithCookies(
 	beforeClientStart func(),
 ) (*bridgev2.LoginStep, error) {
 	log.Debug().
-		Strs("cookie_names", exslices.CastToString[string](slices.Collect(maps.Keys(c.GetAll())))).
+		Strs("cookie_names", shape.Keys(c.GetAll())).
 		Msg("Logging in with cookies")
 	if requireNative {
 		if nativeSession == nil || nativeSession.Authorization == "" || nativeSession.UserID != c.Get(cookies.IGCookieDSUserID) {
@@ -170,10 +216,13 @@ func loginWithCookies(
 		} else if errors.Is(err, httpclient.ErrTokenInvalidated) {
 			return nil, loginerrors.TokenInvalidated
 		} else if errors.Is(err, httpclient.ErrUnexpectedError) {
-			return nil, fmt.Errorf("%w: %w", loginerrors.InboxLoadFailed, err)
+			return nil, fmt.Errorf("%w: %w", loginerrors.InboxLoadFailed.WithInternalError(err), err)
 		} else {
-			return nil, fmt.Errorf("%w: %w", loginerrors.Unknown, err)
+			return nil, fmt.Errorf("%w: %w", loginerrors.Unknown.WithInternalError(err), err)
 		}
+	}
+	if requireNative {
+		nativeSession = client.GetInstagramNativeSession()
 	}
 
 	ownFBID := client.GetOwnFBID()
@@ -210,6 +259,9 @@ func loginWithCookies(
 	if err != nil {
 		return nil, fmt.Errorf("failed to save new login: %w", err)
 	}
+	if nativeSession == nil {
+		conn.saveInstagramWebDevice(ctx, bridgeUser, c)
+	}
 	if beforeClientStart != nil {
 		beforeClientStart()
 	}
@@ -219,6 +271,8 @@ func loginWithCookies(
 	// Override the client because LoadMessagesPage saves some state and we don't want to call it again
 	client.SetLogger(ul.Log.With().Str("component", "instameow").Logger())
 	client.SetEventHandler(igClient.handleIGEvent)
+	client.SetSaveNativeSession(igClient.saveNativeSession)
+	igClient.lastFullReconnect = time.Now()
 	igClient.Client = client
 
 	dumpedState, err := client.DumpState()
@@ -235,16 +289,34 @@ func loginWithCookies(
 		igClient.schedulePeriodicReconnect(backgroundCtx)
 		zerolog.Ctx(ctx).Debug().Msg("Processed mailbox after login, connecting to DGW")
 		go igClient.Client.Connect(backgroundCtx)
+		igClient.refreshVettedDeviceNonces(backgroundCtx, true)
 	}()
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: fmt.Sprintf("Logged in as %s (%s)", user.GetName(), ul.ID),
+		Instructions: msgStepCompleteInstructions.Render(l10n.Params{"name": user.GetName(), "id": string(ul.ID)}),
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,
 		},
 	}, nil
+}
+
+func (ic *IGConnector) saveInstagramWebDevice(ctx context.Context, user *bridgev2.User, c *cookies.Cookies) {
+	if ic.DB == nil || c == nil {
+		return
+	}
+	device := types.InstagramWebDevice{
+		MachineID: c.Get(cookies.IGCookieMachineID),
+		DeviceID:  c.Get(cookies.IGCookieDeviceID),
+		Datr:      c.Get(cookies.MetaCookieDatr),
+	}
+	if device.MachineID == "" || device.DeviceID == "" {
+		return
+	}
+	if err := ic.DB.PutInstagramWebDevice(ctx, user.MXID, device); err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to save Instagram web device")
+	}
 }
 
 func submitInstagramCookies(ctx context.Context, conn *IGConnector, user *bridgev2.User, strCookies map[string]string, nativeSession *types.InstagramNativeSession) (*bridgev2.LoginStep, error) {
@@ -261,7 +333,7 @@ func submitInstagramCookies(ctx context.Context, conn *IGConnector, user *bridge
 	}
 
 	log := user.Log.With().Str("component", "instameow").Logger()
-	client, err := getInstaClient(log, conn, c, conn.Config.ProxyOther)
+	client, err := getInstaClient(ctx, log, conn, c, conn.Config.ProxyOther)
 	if err != nil {
 		return nil, err
 	}
