@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"math/rand/v2"
-	"net/http"
-	"net/url"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -21,7 +19,6 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	waTypes "go.mau.fi/whatsmeow/types"
-	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
@@ -40,28 +37,35 @@ type MetaClient struct {
 	UserLogin *bridgev2.UserLogin
 	Ghost     *bridgev2.Ghost
 
-	stopHandlingTables     atomic.Pointer[context.CancelFunc]
-	initialTable           atomic.Pointer[table.LSTable]
-	initialTableHandled    atomic.Bool
-	unhandledTables        atomic.Int32
-	parsedTables           []*parsedTable
-	parsedTablesLock       sync.Mutex
-	parsedTablesWake       chan struct{}
-	tableLoopLock          sync.Mutex
-	backfillCollectors     map[int64]*BackfillCollector
-	historyReadStates      *exsync.Map[int64, historyReadState]
-	historyUploadLock      sync.Mutex
-	historyBackupID        string
-	historyBackupCheckedAt time.Time
-	backfillLock           sync.Mutex
-	mediaRefreshLock       exsync.KeyedMutex[int64]
-	connectLock            sync.Mutex
-	pushRegistrationLock   sync.Mutex
-	stopConnectAttempt     atomic.Pointer[context.CancelFunc]
-	permanentErrored       atomic.Bool
-	reconnecting           atomic.Bool
+	stopHandlingTables   atomic.Pointer[context.CancelFunc]
+	initialTable         atomic.Pointer[table.LSTable]
+	initialTableHandled  atomic.Bool
+	unhandledTables      atomic.Int32
+	parsedTables         []*parsedTable
+	parsedTablesLock     sync.Mutex
+	parsedTablesWake     chan struct{}
+	tableLoopLock        sync.Mutex
+	backfillCollectors   map[int64]*BackfillCollector
+	historyReadStates    *exsync.Map[int64, historyReadState]
+	communitySync        map[int64]communitySyncState
+	communitySyncLock    sync.Mutex
+	communityStaleLock   exsync.KeyedMutex[int64]
+	backfillLock         sync.Mutex
+	mediaRefreshLock     exsync.KeyedMutex[int64]
+	connectLock          sync.Mutex
+	pushRegistrationLock sync.Mutex
+	stopConnectAttempt   atomic.Pointer[context.CancelFunc]
+	permanentErrored     atomic.Bool
+	reconnecting         atomic.Bool
 
 	editChannels *exsync.Map[string, chan *FBEditEvent]
+
+	stickerLock          sync.Mutex
+	stickerTray          []messagix.StickerPack
+	stickerTrayErr       error
+	stickerTrayFetchedAt time.Time
+	stickerPacks         *exsync.Map[string, cachedStickerPack]
+	stickerPackLock      exsync.KeyedMutex[string]
 
 	connectBackgroundEvt           chan connectBackgroundEvent
 	connectBackgroundWAOfflineSync *exsync.Event
@@ -93,12 +97,18 @@ type MetaClient struct {
 	pendingPoll  atomic.Pointer[pendingPollSend]
 
 	pollQueries sync.Map
+
+	requestedThreads    *exsync.Set[int64]
+	requestedHybridKeys *exsync.Set[int64]
+
+	historyUploads historyUploadQueue
 }
 
 func (m *MetaConnector) getMessagixConfig() *messagix.Config {
 	return &messagix.Config{
 		ClientSettings:            m.Bridge.GetHTTPClientSettings(),
 		LogRedactedLoginResponses: m.Config.LogRedactedLoginResponses,
+		NativeMailbox:             m.Config.NativeMailbox,
 	}
 }
 
@@ -115,9 +125,13 @@ func (m *MetaConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 		LoginMeta: loginMetadata,
 		UserLogin: login,
 
-		parsedTablesWake:   make(chan struct{}, 1),
-		backfillCollectors: make(map[int64]*BackfillCollector),
-		historyReadStates:  exsync.NewMap[int64, historyReadState](),
+		parsedTablesWake:    make(chan struct{}, 1),
+		backfillCollectors:  make(map[int64]*BackfillCollector),
+		historyReadStates:   exsync.NewMap[int64, historyReadState](),
+		communitySync:       make(map[int64]communitySyncState),
+		requestedThreads:    exsync.NewSet[int64](),
+		requestedHybridKeys: exsync.NewSet[int64](),
+		stickerPacks:        exsync.NewMap[string, cachedStickerPack](),
 
 		connectBackgroundWAOfflineSync: exsync.NewEvent(),
 
@@ -130,52 +144,9 @@ func (m *MetaConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 }
 
 var (
-	_ bridgev2.NetworkAPI                    = (*MetaClient)(nil)
-	_ bridgev2.CredentialExportingNetworkAPI = (*MetaClient)(nil)
-	_ status.BridgeStateFiller               = (*MetaClient)(nil)
+	_ bridgev2.NetworkAPI      = (*MetaClient)(nil)
+	_ status.BridgeStateFiller = (*MetaClient)(nil)
 )
-
-var getProxyClient = &http.Client{Timeout: 30 * time.Second}
-
-type respGetProxy struct {
-	ProxyURL string `json:"proxy_url"`
-}
-
-// TODO this should be moved into mautrix-go
-
-func (m *MetaConnector) getProxy(reason string) (string, error) {
-	if m.Config.GetProxyFrom == "" {
-		return m.Config.Proxy, nil
-	}
-	parsed, err := url.Parse(m.Config.GetProxyFrom)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse address: %w", err)
-	}
-	q := parsed.Query()
-	q.Set("reason", reason)
-	parsed.RawQuery = q.Encode()
-	req, err := http.NewRequest(http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to prepare request: %w", err)
-	}
-	req.Header.Set("User-Agent", mautrix.DefaultUserAgent)
-	resp, err := getProxyClient.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to send request: %w", err)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode >= 300 || resp.StatusCode < 200 {
-		return "", fmt.Errorf("unexpected status code %d", resp.StatusCode)
-	}
-	var respData respGetProxy
-	err = json.NewDecoder(resp.Body).Decode(&respData)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode response: %w", err)
-	}
-	return respData.ProxyURL, nil
-}
 
 func (m *MetaClient) ensureMessagixClient() {
 	if m.LoginMeta.Cookies != nil && m.Client == nil {
@@ -187,20 +158,9 @@ func (m *MetaClient) ensureMessagixClient() {
 		)
 		m.Client.SetEventHandler(m.handleMetaEvent)
 		m.Client.MessengerLite.SetNativeSession(m.LoginMeta.NativeSession)
-	}
-}
-
-func (m *MetaClient) ExportCredentials(ctx context.Context) any {
-	if m.Client == nil {
-		return nil
-	}
-	if m.LoginMeta.NativeSession == nil {
-		return m.Client.GetCookies()
-	}
-	return &metaCredentials{
-		Platform:      m.LoginMeta.Platform,
-		Cookies:       m.Client.GetCookies(),
-		NativeSession: m.LoginMeta.NativeSession,
+		if m.Main.Config.ProxyOther && m.Main.Bridge.Config.Proxy.IsConfigured() {
+			m.Client.GetHTTP().GetNewProxy = m.Main.Bridge.GetProxy
+		}
 	}
 }
 
@@ -214,7 +174,6 @@ func (m *MetaClient) Connect(ctx context.Context) {
 }
 
 func (m *MetaClient) connect(ctx context.Context) {
-	m.historyReadStates.Clear()
 	if m.metaState.StateEvent == "" && m.waState.StateEvent == "" {
 		// Ensure both states start at CONNECTING now
 		m.metaState.StateEvent = status.StateConnecting
@@ -229,7 +188,11 @@ func (m *MetaClient) connect(ctx context.Context) {
 	m.connectWithRetry(retryCtx, ctx, 0)
 }
 
-const MaxConnectRetries = 10
+const (
+	MaxConnectRetries          = 10
+	MaxInboxServerErrorRetries = 16
+	MaxConnectRetryDelay       = time.Hour
+)
 
 func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts int) {
 	if m.LoginMeta.Platform == types.Instagram {
@@ -237,6 +200,14 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 		m.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateBadCredentials,
 			Error:      IGNotSupported,
+		})
+		return
+	}
+	if m.LoginMeta.Cookies != nil && m.LoginMeta.Platform.IsMessengerLite() && m.LoginMeta.NativeSession == nil {
+		m.permanentErrored.Store(true)
+		m.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateBadCredentials,
+			Error:      MetaNoNativeSession,
 		})
 		return
 	}
@@ -250,7 +221,7 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 		return
 	}
 	if attempts > 0 {
-		retryIn := time.Duration(1<<attempts) * time.Second
+		retryIn := min(time.Duration(1<<attempts)*time.Second, MaxConnectRetryDelay)
 		zerolog.Ctx(ctx).Debug().Stringer("retry_in", retryIn).Msg("Sleeping before retrying connection")
 		select {
 		case <-time.After(retryIn):
@@ -277,15 +248,12 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 	} else {
 		zerolog.Ctx(ctx).Debug().Msg("No saved reconnection state")
 	}
-	if m.Main.Config.ProxyOther && (m.Main.Config.GetProxyFrom != "" || m.Main.Config.Proxy != "") {
-		cli.GetHTTP().GetNewProxy = m.Main.getProxy
-		if !cli.GetHTTP().UpdateProxy("connect") {
-			m.UserLogin.BridgeState.Send(status.BridgeState{
-				StateEvent: status.StateUnknownError,
-				Error:      MetaProxyUpdateFail,
-			})
-			return
-		}
+	if !cli.GetHTTP().UpdateProxy(ctx, "connect") {
+		m.UserLogin.BridgeState.Send(status.BridgeState{
+			StateEvent: status.StateUnknownError,
+			Error:      MetaProxyUpdateFail,
+		})
+		return
 	}
 	m.initialTableHandled.Store(false)
 	m.permanentErrored.Store(false)
@@ -370,12 +338,27 @@ func (m *MetaClient) connectWithRetry(retryCtx, ctx context.Context, attempts in
 				Error:      MetaGraphQLError,
 				Message:    gqlErr.Message,
 			})
+		} else if m.LoginMeta.Platform.IsMessengerLite() && errors.Is(err, httpclient.ErrPageInternalServerError) && attempts < MaxInboxServerErrorRetries {
+			m.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateTransientDisconnect,
+				Error:      MetaConnectError,
+			})
+			m.connectWithRetry(retryCtx, ctx, attempts+1)
 		} else if attempts < MaxConnectRetries && !errors.Is(err, httpclient.ErrVersionIDNotFound) {
 			m.UserLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateTransientDisconnect,
 				Error:      MetaConnectError,
 			})
 			m.connectWithRetry(retryCtx, ctx, attempts+1)
+		} else if m.LoginMeta.Platform.IsMessengerLite() && errors.Is(err, httpclient.ErrPageInternalServerError) {
+			m.permanentErrored.Store(true)
+			m.UserLogin.BridgeState.Send(status.BridgeState{
+				StateEvent: status.StateBadCredentials,
+				Error:      MetaInboxLoadFailed,
+				Info: map[string]any{
+					"go_error": err.Error(),
+				},
+			})
 		} else {
 			m.UserLogin.BridgeState.Send(status.BridgeState{
 				StateEvent: status.StateUnknownError,
@@ -415,13 +398,23 @@ func (m *MetaClient) connectWithTable(ctx context.Context, initialTable *table.L
 
 	m.initialTable.Store(initialTable)
 
-	err = m.Client.Connect(ctx)
+	cli := m.Client
+	if cli == nil {
+		zerolog.Ctx(ctx).Warn().Msg("Client was disconnected before connecting with initial table")
+		return
+	}
+	err = cli.Connect(ctx)
 	if err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to connect")
 		m.UserLogin.BridgeState.Send(status.BridgeState{
 			StateEvent: status.StateUnknownError,
 			Error:      MetaConnectError,
 		})
+		return
+	}
+	if m.Client != cli {
+		zerolog.Ctx(ctx).Warn().Msg("Client was disconnected while connecting with initial table")
+		cli.Disconnect()
 		return
 	}
 
@@ -455,6 +448,7 @@ func (m *MetaClient) periodicReconnect() {
 		(*oldCancel)()
 	}
 	interval := time.Duration(m.Main.Config.ForceRefreshIntervalSeconds) * time.Second
+	interval -= rand.N(interval / 10)
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	m.UserLogin.Log.Info().Stringer("interval", interval).Msg("Starting periodic reconnect loop")
@@ -587,6 +581,18 @@ func (m *MetaClient) connectE2EE() error {
 			return fmt.Errorf("failed to register e2ee device: %w", err)
 		}
 		m.LoginMeta.WADeviceID = m.WADevice.ID.Device
+		staleDevice, err := m.Main.DeviceStore.GetDevice(ctx, *m.WADevice.ID)
+		if err != nil {
+			return fmt.Errorf("failed to check for existing whatsmeow device: %w", err)
+		} else if staleDevice != nil {
+			log.Warn().
+				Stringer("jid", m.WADevice.ID).
+				Msg("Meta reissued an existing device ID, deleting old device keys from store")
+			err = m.Main.DeviceStore.DeleteDevice(ctx, staleDevice)
+			if err != nil {
+				return fmt.Errorf("failed to delete old whatsmeow device: %w", err)
+			}
+		}
 		err = m.WADevice.Save(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to save whatsmeow device store: %w", err)
@@ -600,8 +606,8 @@ func (m *MetaClient) connectE2EE() error {
 	if err != nil {
 		return fmt.Errorf("failed to prepare e2ee client: %w", err)
 	}
-	if m.Main.Config.ProxyE2EE && m.Main.Config.Proxy != "" {
-		m.E2EEClient.SetProxyAddress(m.Main.Config.Proxy)
+	if m.Main.Config.ProxyE2EE && m.Main.Bridge.Config.Proxy.URL != "" {
+		m.E2EEClient.SetProxyAddress(m.Main.Bridge.Config.Proxy.URL)
 	}
 	if m.Main.Bridge.Config.PortalEventBuffer == 0 {
 		m.E2EEClient.SynchronousAck = true
@@ -691,6 +697,7 @@ func (m *MetaClient) disconnect(dumpState bool) (state json.RawMessage) {
 	if stopE2EEReconnect := m.stopE2EEReconnect.Swap(nil); stopE2EEReconnect != nil {
 		(*stopE2EEReconnect)()
 	}
+	m.historyUploads.Stop()
 	m.e2eeReconnectAttempts.Store(0)
 	m.e2eeLogoutRetried.Store(false)
 	return
@@ -705,7 +712,39 @@ func (m *MetaClient) IsThisUser(ctx context.Context, userID networkid.UserID) bo
 }
 
 func (m *MetaClient) LogoutRemote(ctx context.Context) {
+	cli := m.Client
+	if cli == nil && m.LoginMeta.Platform != types.Instagram {
+		m.ensureMessagixClient()
+		if cli = m.Client; !cli.GetHTTP().UpdateProxy(ctx, "logout") {
+			cli = nil
+		}
+	}
+	if ecli := m.E2EEClient; ecli != nil && ecli.IsConnected() {
+		ecli.RemoveEventHandlers()
+		if err := ecli.Logout(ctx); err != nil {
+			zerolog.Ctx(ctx).Err(err).Msg("Failed to remove encrypted chat device")
+		}
+	}
 	m.disconnect(false)
+	if cli != nil {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		switch {
+		case m.LoginMeta.NativeSession != nil:
+			if token := m.LoginMeta.NativePushToken; token != "" {
+				if err := cli.Facebook.UnregisterNativePushNotifications(ctx, m.LoginMeta.NativeSession, token); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to unregister native push")
+				}
+			}
+			if err := cli.MessengerLite.Logout(ctx); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to log out of Messenger app session")
+			}
+		case m.LoginMeta.Platform == types.Messenger:
+			if err := cli.Facebook.Logout(ctx); err != nil {
+				zerolog.Ctx(ctx).Err(err).Msg("Failed to log out of Messenger web session")
+			}
+		}
+	}
 	if dev := m.WADevice; dev != nil {
 		err := dev.Delete(ctx)
 		if err != nil {

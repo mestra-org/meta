@@ -184,11 +184,8 @@ func (mc *MessageConverter) ToMatrix(
 			content.BeeperLinkPreviews = make([]*event.BeeperLinkPreview, len(urlPreviews))
 			previewLinks := make([]string, len(urlPreviews))
 			for i, preview := range urlPreviews {
-				partID := networkid.PartID(fmt.Sprintf("beeper_link_preview_%d", i))
-				ctx := context.WithValue(ctx, mediadl.ContextKeyPartID, partID)
-				content.BeeperLinkPreviews[i] = mc.urlPreviewToBeeper(ctx, preview)
+				content.BeeperLinkPreviews[i] = urlPreviewToBeeper(preview)
 				previewLinks[i] = content.BeeperLinkPreviews[i].CanonicalURL
-				importantPartIDs = append(importantPartIDs, partID)
 			}
 			// TODO do more fancy detection of whether the link is in the body?
 			if len(content.Body) == 0 {
@@ -301,6 +298,9 @@ func (mc *MessageConverter) ToMatrix(
 		// slice, so we are safe to assume that if it returns true, then there is
 		// exactly one item in the slice and it is the media part ID.
 		cm.Parts[0].ID = importantPartIDs[0]
+	}
+	if len(urlPreviews) > 0 {
+		mc.reuploadURLPreviewImages(ctx, cm.Parts[len(cm.Parts)-1], urlPreviews)
 	}
 	return cm, nil
 }
@@ -487,36 +487,53 @@ func addExternalURLCaption(content *event.MessageEventContent, externalURL strin
 	}
 }
 
-func (mc *MessageConverter) urlPreviewToBeeper(ctx context.Context, att *table.WrappedXMA) *event.BeeperLinkPreview {
-	preview := &event.BeeperLinkPreview{
+func urlPreviewToBeeper(att *table.WrappedXMA) *event.BeeperLinkPreview {
+	return &event.BeeperLinkPreview{
 		LinkPreview: event.LinkPreview{
 			CanonicalURL: removeLPHP(att.CTA.ActionUrl),
 			Title:        att.TitleText,
 			Description:  att.SubtitleText,
 		},
 	}
-	if att.PreviewUrl != "" {
-		// URL previews don't typically need refresh metadata
+}
+
+func (mc *MessageConverter) reuploadURLPreviewImages(ctx context.Context, part *bridgev2.ConvertedMessagePart, urlPreviews []*table.WrappedXMA) {
+	previews := part.Content.BeeperLinkPreviews[len(part.Content.BeeperLinkPreviews)-len(urlPreviews):]
+	meta := part.DBMetadata.(*metaid.MessageMetadata)
+	ctx = context.WithValue(ctx, mediadl.ContextKeyPartID, part.ID)
+	for i, att := range urlPreviews {
+		if att.PreviewUrl == "" {
+			continue
+		}
+		ctx := context.WithValue(ctx, mediadl.ContextKeyLinkPreviewIndex, i)
 		converted, err := mc.reuploadAttachment(
 			ctx, att.AttachmentType, att.PreviewUrl, "preview", att.PreviewUrlMimeType, 0, int(att.PreviewWidth), int(att.PreviewHeight), 0,
 			nil,
 		)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload URL preview image")
-		} else {
-			preview.ImageEncryption = converted.Content.File
-			preview.ImageURL = converted.Content.URL
-			preview.ImageWidth = event.IntOrString(converted.Content.Info.Width)
-			preview.ImageHeight = event.IntOrString(converted.Content.Info.Height)
-			preview.ImageSize = event.IntOrString(converted.Content.Info.Size)
+			continue
+		}
+		previews[i].ImageEncryption = converted.Content.File
+		previews[i].ImageURL = converted.Content.URL
+		previews[i].ImageWidth = event.IntOrString(converted.Content.Info.Width)
+		previews[i].ImageHeight = event.IntOrString(converted.Content.Info.Height)
+		previews[i].ImageSize = event.IntOrString(converted.Content.Info.Size)
+		if dmm := converted.DBMetadata.(*metaid.MessageMetadata).DirectMediaMeta; dmm != nil {
+			if meta.LinkPreviewMediaMeta == nil {
+				meta.LinkPreviewMediaMeta = make([]json.RawMessage, len(urlPreviews))
+			}
+			meta.LinkPreviewMediaMeta[i] = dmm
 		}
 	}
-	return preview
 }
 
 func (mc *MessageConverter) xmaAttachmentToMatrix(ctx context.Context, att *table.WrappedXMA) []*bridgev2.ConvertedMessagePart {
 	if att.CTA != nil && att.CTA.Type_ == "xma_live_location_sharing" {
 		return []*bridgev2.ConvertedMessagePart{mc.xmaLocationToMatrix(ctx, att)}
+	}
+	if isXMACallLog(att) {
+		return []*bridgev2.ConvertedMessagePart{xmaCallLogToMatrix(att)}
 	}
 	url := att.PlayableUrl
 	mime := att.PlayableUrlMimeType
@@ -549,8 +566,8 @@ func (mc *MessageConverter) xmaAttachmentToMatrix(ctx context.Context, att *tabl
 			},
 		}}
 	} else if errors.Is(err, mediadl.ErrURLNotFound) && att.XmaDataclass != "" {
-		if part := mc.xmaBloksTemplateToMatrix(ctx, att.XmaDataclass); part != nil {
-			return []*bridgev2.ConvertedMessagePart{part}
+		if parts := mc.xmaBloksTemplatesToMatrix(ctx, att.XmaDataclass); len(parts) > 0 {
+			return parts
 		}
 	}
 	if err != nil {
@@ -571,11 +588,18 @@ func (mc *MessageConverter) xmaAttachmentToMatrix(ctx context.Context, att *tabl
 	return parts
 }
 
+type xmaCustomTemplateData struct {
+	Payload string `json:"payload"`
+}
+
+// xmaTemplateDataclass is the content of an XMA dataclass: XMSGXmaSingleContent has one
+// custom_template_data, XMSGXmaMultiContent has a list of items that each have one.
 type xmaTemplateDataclass struct {
 	Content struct {
-		CustomTemplateData *struct {
-			Payload string `json:"payload"`
-		} `json:"custom_template_data"`
+		CustomTemplateData *xmaCustomTemplateData `json:"custom_template_data"`
+		List               []struct {
+			CustomTemplateData *xmaCustomTemplateData `json:"custom_template_data"`
+		} `json:"list"`
 	} `json:"content"`
 }
 
@@ -605,12 +629,39 @@ func findBloksOnClick(comp *bloks.BloksTreeComponent, fn bloks.BloksFunctionID) 
 	return findBloksCall(&script.AST, fn)
 }
 
-func (mc *MessageConverter) xmaBloksTemplateToMatrix(ctx context.Context, dataclass string) *bridgev2.ConvertedMessagePart {
+func (mc *MessageConverter) xmaBloksTemplatesToMatrix(ctx context.Context, dataclass string) []*bridgev2.ConvertedMessagePart {
 	var dc xmaTemplateDataclass
-	var bundle bloks.BloksBundle
-	if err := json.Unmarshal([]byte(dataclass), &dc); err != nil || dc.Content.CustomTemplateData == nil {
+	if err := json.Unmarshal([]byte(dataclass), &dc); err != nil {
 		return nil
-	} else if err = json.Unmarshal([]byte(dc.Content.CustomTemplateData.Payload), &bundle); err != nil {
+	}
+	templates := []*xmaCustomTemplateData{dc.Content.CustomTemplateData}
+	for _, item := range dc.Content.List {
+		templates = append(templates, item.CustomTemplateData)
+	}
+	basePartID, _ := ctx.Value(mediadl.ContextKeyPartID).(networkid.PartID)
+	var parts []*bridgev2.ConvertedMessagePart
+	mediaParts := 0
+	for _, template := range templates {
+		if template == nil {
+			continue
+		}
+		itemCtx := ctx
+		if mediaParts > 0 && basePartID != "" {
+			itemCtx = context.WithValue(ctx, mediadl.ContextKeyPartID, networkid.PartID(fmt.Sprintf("%s_%d", basePartID, mediaParts)))
+		}
+		if part := mc.xmaBloksTemplateToMatrix(itemCtx, template.Payload); part != nil {
+			parts = append(parts, part)
+			if part.ID != "" {
+				mediaParts++
+			}
+		}
+	}
+	return parts
+}
+
+func (mc *MessageConverter) xmaBloksTemplateToMatrix(ctx context.Context, payload string) *bridgev2.ConvertedMessagePart {
+	var bundle bloks.BloksBundle
+	if err := json.Unmarshal([]byte(payload), &bundle); err != nil {
 		zerolog.Ctx(ctx).Err(err).Msg("Failed to parse XMA Bloks template")
 		return nil
 	}
@@ -702,4 +753,39 @@ func (mc *MessageConverter) reuploadAttachment(
 		DirectMedia:    mc.DirectMedia,
 		MaxFileSize:    mc.MaxFileSize,
 	})
+}
+
+func xmaCallLogToMatrix(att *table.WrappedXMA) *bridgev2.ConvertedMessagePart {
+	return CallLogToMatrix(att.TitleText, strings.Contains(att.CTA.Type_, "video"), strings.Contains(att.CTA.Type_, "_missed_"))
+}
+
+func CallLogToMatrix(body string, video, missed bool) *bridgev2.ConvertedMessagePart {
+	callType := event.BeeperActionMessageCallTypeVoice
+	if video {
+		callType = event.BeeperActionMessageCallTypeVideo
+	}
+	if body == "" {
+		body = "Audio call"
+		if video {
+			body = "Video call"
+		}
+		if missed {
+			body = "Missed " + strings.ToLower(body)
+		}
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType: event.MsgText,
+			Body:    body,
+			BeeperActionMessage: &event.BeeperActionMessage{
+				Type:     event.BeeperActionMessageCall,
+				CallType: callType,
+			},
+		},
+	}
+}
+
+func isXMACallLog(att *table.WrappedXMA) bool {
+	return att.CTA != nil && strings.HasPrefix(att.CTA.Type_, "xma_rtc_")
 }

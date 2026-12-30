@@ -98,6 +98,7 @@ func wrapMetaError(err error) error {
 			WithSendNotice(true)
 	case errors.Is(err, whatsmeow.ErrServerReturnedError), errors.As(err, &iqErr):
 		return withFallbackMessage(bridgev2.WrapErrorInStatus(err), "Facebook returned an error").
+			WithErrorReason(event.MessageStatusNetworkError).
 			WithIsCertain(true).
 			WithSendNotice(true)
 	case errors.As(err, &lsErr), errors.As(err, &gqlErr), errors.Is(err, httpclient.ErrUnexpectedError):
@@ -130,7 +131,7 @@ func wrapMetaRespError(err error) error {
 	var gqlErr *types.GraphQLError
 	switch {
 	case errors.Is(err, httpclient.ErrRateLimited):
-		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Rate limited by Facebook. Try again later.").WithStatus(http.StatusBadRequest))
+		mapped = bridgev2.RespError(mautrix.MLimitExceeded.WithMessage("Rate limited by Facebook. Try again later.").WithStatus(http.StatusBadRequest)).WithLoginErrorKind(mautrix.LoginErrorKindRemoteLimit)
 	case errors.Is(err, messagix.ErrClientIsNil), errors.Is(err, dgw.ErrSocketNotOpen):
 		mapped = bridgev2.RespError(mautrix.MUnknown.WithMessage("Not connected to Facebook"))
 	case errors.Is(err, dgw.ErrAckTimeout), errors.Is(err, dgw.ErrReceiveTimeout),
@@ -139,7 +140,7 @@ func wrapMetaRespError(err error) error {
 	case errors.Is(err, httpclient.ErrTokenInvalidated):
 		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Logged out of Facebook"))
 	case isMetaAccountError(err):
-		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Facebook requires you to check your account on the website or app"))
+		mapped = bridgev2.RespError(mautrix.MForbidden.WithMessage("Facebook requires you to check your account on the website or app")).WithLoginErrorKind(mautrix.LoginErrorKindUserAccount)
 	case errors.As(err, &lsErr), errors.As(err, &gqlErr), errors.Is(err, httpclient.ErrUnexpectedError):
 		msg := "Facebook returned an error"
 		if he, ok := errors.AsType[bridgev2.HumanError](err); ok && he.HumanError() != "" {
